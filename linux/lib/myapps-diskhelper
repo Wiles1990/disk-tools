@@ -1,0 +1,587 @@
+#!/usr/bin/env python3
+# myapps-diskhelper - the only part of the Linux apps that touches drives.
+#
+# The apps run "list" as the normal user. "wipe", "format" and "clone" are run
+# through pkexec (as root), so this file re-checks every safety rule itself and
+# only ever acts on devices that lsblk reports - never on an arbitrary path.
+#
+# Output is one JSON object per line: {"log": ...}, {"progress": ...}, and a
+# final {"done": true, "ok": bool, "msg": ...}.
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+SYSTEM_MOUNTS = ("/", "/boot", "/boot/efi", "/efi", "/usr", "/var", "/home")
+MSDATA = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
+LINUXFS = "0fc63daf-8483-4772-8e79-3d69d8477de4"
+ESP_TYPES = ("c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "0xef", "ef")
+
+# name: (mkfs tool, GPT type, MBR type, parted hint, max label length)
+FILESYSTEMS = {
+    "ext4": ("mkfs.ext4", LINUXFS, "83", "ext4", 16),
+    "ntfs": ("mkfs.ntfs", MSDATA, "7", "ntfs", 32),
+    "exfat": ("mkfs.exfat", MSDATA, "7", "ntfs", 15),
+    "fat32": ("mkfs.vfat", MSDATA, "c", "fat32", 11),
+    "btrfs": ("mkfs.btrfs", LINUXFS, "83", "ext4", 255),
+    "xfs": ("mkfs.xfs", LINUXFS, "83", "ext4", 12),
+}
+FS_ORDER = ["ext4", "ntfs", "exfat", "fat32", "btrfs", "xfs"]
+
+
+class Fail(Exception):
+    pass
+
+
+class Cancelled(Exception):
+    pass
+
+
+def emit(**kw):
+    sys.stdout.write(json.dumps(kw) + "\n")
+    sys.stdout.flush()
+
+
+def log(msg):
+    emit(log=msg)
+
+
+def find_tool(name):
+    extra = "/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin"
+    return shutil.which(name, path=os.environ.get("PATH", "") + ":" + extra)
+
+
+def run(cmd, check=True, quiet=False):
+    tool = find_tool(cmd[0])
+    if not tool:
+        if check:
+            raise Fail(cmd[0] + " is not installed.")
+        return None
+    r = subprocess.run([tool] + cmd[1:], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       universal_newlines=True, stdin=subprocess.DEVNULL)
+    if r.returncode != 0 and check:
+        err = (r.stderr or r.stdout).strip().splitlines()
+        raise Fail(cmd[0] + " failed: " + (err[-1] if err else "exit code %d" % r.returncode))
+    if not quiet and r.returncode == 0 and cmd[0].startswith("mkfs"):
+        log(cmd[0] + " finished.")
+    return r
+
+
+# ------------------------------------------------------------------ discovery
+
+COLS = ["NAME", "PATH", "TYPE", "SIZE", "FSTYPE", "LABEL", "MODEL", "TRAN", "RO", "RM",
+        "LOG-SEC", "PTTYPE", "PARTTYPE", "MOUNTPOINTS"]
+
+
+def lsblk_raw():
+    lsblk = find_tool("lsblk")
+    if not lsblk:
+        raise Fail("lsblk is not installed (package util-linux).")
+    err = ""
+    for cols in (COLS, [c if c != "MOUNTPOINTS" else "MOUNTPOINT" for c in COLS]):
+        r = subprocess.run([lsblk, "-J", "-b", "-o", ",".join(cols)], stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True)
+        if r.returncode == 0:
+            return json.loads(r.stdout).get("blockdevices", [])
+        err = r.stderr.strip()
+    raise Fail("lsblk failed: " + err)
+
+
+def _bool(v):
+    return v in (True, 1, "1", "true")
+
+
+def _mounts(n):
+    m = n.get("mountpoints")
+    if m is None:
+        m = [n.get("mountpoint")]
+    return [x for x in m if x]
+
+
+def subtree(n):
+    yield n
+    for c in n.get("children") or []:
+        for d in subtree(c):
+            yield d
+
+
+def lock_reason(n, is_disk):
+    for d in subtree(n):
+        for m in _mounts(d):
+            if m == "[SWAP]":
+                return "Swap in use"
+            if m in SYSTEM_MOUNTS or m.startswith("/boot"):
+                return "System (" + m + ")"
+    for d in subtree(n):
+        if d is not n and d.get("type") not in ("part", "loop", "disk"):
+            return "In use by " + str(d.get("type")).upper()
+    if _bool(n.get("ro")):
+        return "Read-only"
+    if is_disk and not int(n.get("size") or 0):
+        return "No media"
+    return ""
+
+
+def all_mounts(n):
+    out = []
+    for d in subtree(n):
+        out.extend(m for m in _mounts(d))
+    return out
+
+
+def describe(include_loops):
+    disks = []
+    for n in lsblk_raw():
+        t = n.get("type")
+        name = n.get("name") or ""
+        if name.startswith(("zram", "ram")):
+            continue
+        if t != "disk" and not (include_loops and t == "loop"):
+            continue
+        if t == "loop" and not int(n.get("size") or 0):
+            continue
+        parts = []
+        for c in n.get("children") or []:
+            if c.get("type") != "part":
+                continue
+            parts.append({
+                "path": c.get("path") or "/dev/" + c["name"],
+                "size": int(c.get("size") or 0),
+                "fstype": c.get("fstype") or "",
+                "label": c.get("label") or "",
+                "mounts": all_mounts(c),
+                "parttype": (c.get("parttype") or "").lower(),
+                "locked": lock_reason(c, False),
+            })
+        disks.append({
+            "path": n.get("path") or "/dev/" + name,
+            "name": (n.get("model") or "").strip() or ("Loop device" if t == "loop" else name),
+            "size": int(n.get("size") or 0),
+            "tran": (n.get("tran") or ("loop" if t == "loop" else "")).upper(),
+            "removable": _bool(n.get("rm")),
+            "table": {"dos": "MBR", "gpt": "GPT"}.get(n.get("pttype") or "", ""),
+            "sector": int(n.get("log-sec") or 512),
+            "mounts": all_mounts(n),
+            "locked": lock_reason(n, True),
+            "fstype": n.get("fstype") or "",
+            "parts": parts,
+            "_node": n,
+        })
+    return disks
+
+
+def find_disk(path, expect_size, include_loops=True):
+    for d in describe(include_loops):
+        if d["path"] == path:
+            if expect_size is not None and d["size"] != expect_size:
+                raise Fail(path + " has changed size since the list was loaded - press Refresh and pick again.")
+            return d
+    raise Fail(path + " is not a drive any more - press Refresh and pick again.")
+
+
+def find_part(path, expect_size):
+    for d in describe(True):
+        for c in d["_node"].get("children") or []:
+            if (c.get("path") or "/dev/" + c["name"]) == path and c.get("type") == "part":
+                if expect_size is not None and int(c.get("size") or 0) != expect_size:
+                    raise Fail(path + " has changed since the list was loaded - press Refresh.")
+                return d, c
+    raise Fail(path + " is not a partition any more - press Refresh and pick again.")
+
+
+# ------------------------------------------------------------------ actions
+
+def release(node):
+    """Unmounts everything on node (and turns off swap there)."""
+    for d in reversed(list(subtree(node))):
+        dev = d.get("path") or "/dev/" + d["name"]
+        for m in _mounts(d):
+            if m == "[SWAP]":
+                log("Turning off swap on " + dev)
+                run(["swapoff", dev])
+            else:
+                log("Unmounting " + m)
+                r = run(["umount", m], check=False)
+                if r is None or r.returncode != 0:
+                    raise Fail("Could not unmount " + m + " - close any files or windows using it and try again.")
+
+
+def settle(dev):
+    run(["partprobe", dev], check=False)
+    run(["udevadm", "settle"], check=False)
+    time.sleep(1)
+
+
+def mkfs(dev, fs, label):
+    tool, _, _, _, maxlen = FILESYSTEMS[fs]
+    label = (label or "").strip()[:maxlen]
+    if fs == "fat32":
+        label = label.upper()
+    cmd = {
+        "ext4": [tool, "-F"] + (["-L", label] if label else []),
+        "ntfs": [tool, "-Q", "-F"] + (["-L", label] if label else []),
+        "exfat": [tool] + (["-L", label] if label else []),
+        "fat32": [tool, "-F", "32"] + (["-n", label] if label else []),
+        "btrfs": [tool, "-f"] + (["-L", label] if label else []),
+        "xfs": [tool, "-f"] + (["-L", label] if label else []),
+    }[fs] + [dev]
+    log("Creating " + fs.upper() + " on " + dev + (" labelled '" + label + "'" if label else "") + "...")
+    run(cmd)
+
+
+def check_fs(fs):
+    if fs not in FILESYSTEMS:
+        raise Fail("Unknown file system: " + fs)
+    if not find_tool(FILESYSTEMS[fs][0]):
+        raise Fail(FILESYSTEMS[fs][0] + " is not installed, so " + fs.upper() + " can't be created.")
+
+
+def cmd_wipe(a):
+    check_fs(a.fs)
+    disk = find_disk(a.device, a.expect_size)
+    if disk["locked"]:
+        raise Fail(a.device + " is locked: " + disk["locked"])
+    release(disk["_node"])
+    for p in disk["parts"]:
+        run(["wipefs", "-a", p["path"]], check=False)
+    log("Clearing old partitions and signatures on " + a.device)
+    run(["wipefs", "-a", a.device])
+    table = "gpt" if a.table.lower() == "gpt" else "msdos"
+    log("Creating a new " + ("GPT" if table == "gpt" else "MBR") + " partition table")
+    run(["parted", "-s", a.device, "mklabel", table])
+    run(["parted", "-s", "-a", "optimal", a.device, "mkpart", "primary", FILESYSTEMS[a.fs][3], "1MiB", "100%"])
+    settle(a.device)
+    part = None
+    for _ in range(10):
+        d = find_disk(a.device, None)
+        if d["parts"]:
+            part = d["parts"][0]["path"]
+            break
+        time.sleep(1)
+        settle(a.device)
+    if not part:
+        raise Fail("The new partition did not appear - unplug and replug the drive, then format the partition.")
+    mkfs(part, a.fs, a.label)
+    settle(a.device)
+    return "Done. " + a.device + " now has one " + a.fs.upper() + " partition (" + part + ")."
+
+
+def cmd_format(a):
+    check_fs(a.fs)
+    disk, node = find_part(a.device, a.expect_size)
+    reason = lock_reason(node, False)
+    if reason:
+        raise Fail(a.device + " is locked: " + reason)
+    release(node)
+    run(["wipefs", "-a", a.device], check=False)
+    # Match the partition type to the file system, so Windows and Linux both recognise it.
+    try:
+        cur = (node.get("parttype") or "").lower()
+        num = open("/sys/class/block/%s/partition" % os.path.basename(a.device)).read().strip()
+        if disk["table"] == "GPT":
+            want = FILESYSTEMS[a.fs][1]
+        elif disk["table"] == "MBR":
+            want = FILESYSTEMS[a.fs][2]
+        else:
+            want = ""
+        if want and cur not in ESP_TYPES and cur.replace("0x", "") != want:
+            log("Setting partition type to suit " + a.fs.upper())
+            run(["sfdisk", "--part-type", disk["path"], num, want], check=False, quiet=True)
+            run(["partx", "-u", disk["path"]], check=False, quiet=True)
+    except (OSError, IOError):
+        pass
+    mkfs(a.device, a.fs, a.label)
+    run(["udevadm", "settle"], check=False)
+    return "Done. " + a.device + " is now " + a.fs.upper() + "."
+
+
+# ------------------------------------------------------------------ clone engine
+
+def read_full(read_at, pos, n):
+    out = b""
+    while len(out) < n:
+        chunk = read_at(pos + len(out), n - len(out))
+        if not chunk:
+            raise EOFError("The drive ended earlier than expected.")
+        out += chunk
+    return out
+
+
+class Engine(object):
+    def __init__(self, sector=512, block=4 << 20, skip_bad=False, cancel=None, report=None):
+        self.sector = sector
+        self.block = block
+        self.skip_bad = skip_bad
+        self.cancel = cancel or threading.Event()
+        self.report = report
+        self.bad = 0
+        self._last = 0.0
+
+    def _check(self):
+        if self.cancel.is_set():
+            raise Cancelled()
+
+    def _tick(self, phase, done, total, force=False):
+        now = time.monotonic()
+        if self.report and (force or now - self._last >= 0.25):
+            self._last = now
+            self.report(phase, done, total, self.bad)
+
+    def _read(self, read_at, pos, n, count):
+        try:
+            return read_full(read_at, pos, n)
+        except OSError:
+            if not self.skip_bad:
+                raise
+            buf = bytearray(n)
+            for off in range(0, n, self.sector):
+                self._check()
+                ln = min(self.sector, n - off)
+                try:
+                    buf[off:off + ln] = read_full(read_at, pos + off, ln)
+                except OSError:
+                    if count:
+                        self.bad += 1
+            return bytes(buf)
+
+    def copy(self, read_at, write_at, total):
+        pos = 0
+        while pos < total:
+            self._check()
+            n = min(self.block, total - pos)
+            data = self._read(read_at, pos, n, True)
+            done = 0
+            while done < n:
+                done += write_at(data[done:], pos + done)
+            pos += n
+            self._tick("Copying", pos, total)
+        self._tick("Copying", pos, total, True)
+
+    def verify(self, read_src, read_dst, total):
+        """Returns -1 when both match, else the offset of the first block that differs."""
+        pos = 0
+        while pos < total:
+            self._check()
+            n = min(self.block, total - pos)
+            if self._read(read_src, pos, n, False) != read_full(read_dst, pos, n):
+                return pos
+            pos += n
+            self._tick("Verifying", pos, total)
+        self._tick("Verifying", pos, total, True)
+        return -1
+
+
+def cmd_clone(a, cancel):
+    s = find_disk(a.source, a.expect_source)
+    t = find_disk(a.target, a.expect_target)
+    if s["path"] == t["path"]:
+        raise Fail("The source and target must be different drives.")
+    if t["locked"]:
+        raise Fail(t["path"] + " can't be a target: " + t["locked"])
+    if s["size"] <= 0:
+        raise Fail(s["path"] + " has no readable media.")
+    if t["size"] < s["size"]:
+        raise Fail("The target (%d bytes) is smaller than the source (%d bytes)." % (t["size"], s["size"]))
+    if s["sector"] != t["sector"]:
+        raise Fail("The drives use different sector sizes (%d vs %d bytes)." % (s["sector"], t["sector"]))
+
+    release(t["_node"])
+    if s["mounts"]:
+        if a.unmount_source and not s["locked"]:
+            release(s["_node"])
+        else:
+            log("Note: the source is in use - files that change during the copy may not match.")
+
+    total = s["size"]
+    fs_ = os.open(s["path"], os.O_RDONLY)
+    fd = os.open(t["path"], os.O_RDWR | os.O_EXCL)
+    try:
+        def report(phase, done, tot, bad):
+            emit(progress=done, total=tot, phase=phase, bad=bad)
+
+        eng = Engine(sector=s["sector"], skip_bad=a.skip_bad, cancel=cancel, report=report)
+        log("Copying %s to %s (%d bytes)..." % (s["path"], t["path"], total))
+        started = time.monotonic()
+        eng.copy(lambda p, n: os.pread(fs_, n, p), lambda b, p: os.pwrite(fd, b, p), total)
+        log("Flushing to the target...")
+        os.fsync(fd)
+        log("Copy finished in %d s." % (time.monotonic() - started))
+        if eng.bad:
+            log("%d unreadable sector(s) were filled with zeros." % eng.bad)
+        if a.verify:
+            log("Verifying...")
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            bad_at = eng.verify(lambda p, n: os.pread(fs_, n, p), lambda p, n: os.pread(fd, n, p), total)
+            if bad_at >= 0:
+                raise Fail("Verify failed: the copy differs near byte %d." % bad_at)
+            log("Verify passed - the copy matches the source.")
+    finally:
+        os.close(fs_)
+        os.close(fd)
+
+    if t["size"] > s["size"] and s["table"] == "GPT":
+        # The backup GPT header belongs at the very end of the disk; move it there.
+        if find_tool("sgdisk"):
+            run(["sgdisk", "-e", t["path"]], check=False, quiet=True)
+        else:
+            run(["sfdisk", "--relocate", "gpt-bak-std", t["path"]], check=False, quiet=True)
+    settle(t["path"])
+    msg = "Done. " + t["path"] + " is now a copy of " + s["path"] + "."
+    if t["size"] > s["size"]:
+        log("The extra %.1f GB on the target is unallocated - grow a partition into it with GParted or KDE Partition Manager."
+            % ((t["size"] - s["size"]) / 1e9))
+    log("Tip: the copy has the same file system IDs as the original. Don't mount both at once - use the copy on its own.")
+    return msg
+
+
+# ------------------------------------------------------------------ self test (no drives touched)
+
+def cmd_selftest(_a):
+    import random
+    rnd = random.Random(42)
+    size = 8 << 20
+    data = bytes(rnd.getrandbits(8) for _ in range(size))
+    bad_start, bad_end = (3 << 20) + 512 * 5, (3 << 20) + 512 * 8
+    results = []
+
+    def faulty(p, n):
+        if p < bad_end and p + n > bad_start:
+            raise OSError(5, "Input/output error (simulated)")
+        return data[p:p + n]
+
+    def make_sink():
+        buf = bytearray(size)
+
+        def w(b, p):
+            buf[p:p + len(b)] = b
+            return len(b)
+        return buf, w
+
+    ok = True
+    # 1. Plain copy + verify, then catch a corrupted byte.
+    buf, w = make_sink()
+    e = Engine(block=1 << 20)
+    e.copy(lambda p, n: data[p:p + n], w, size)
+    v1 = e.verify(lambda p, n: data[p:p + n], lambda p, n: bytes(buf[p:p + n]), size)
+    buf[size // 2] ^= 0xFF
+    v2 = e.verify(lambda p, n: data[p:p + n], lambda p, n: bytes(buf[p:p + n]), size)
+    t1 = v1 == -1 and 0 <= v2 <= size // 2 < v2 + e.block
+    results.append("copy+verify=%s corrupted byte found at block %d -> %s" % (v1, v2, "ok" if t1 else "FAIL"))
+    ok &= t1
+    # 2. Read errors stop the copy unless skipping.
+    try:
+        Engine(block=1 << 20).copy(faulty, make_sink()[1], size)
+        results.append("no-skip: did NOT stop -> FAIL")
+        ok = False
+    except OSError:
+        results.append("no-skip: stopped on read error -> ok")
+    # 3. Skipping: bad sectors become zeros, the rest is exact.
+    buf, w = make_sink()
+    e = Engine(block=1 << 20, skip_bad=True)
+    e.copy(faulty, w, size)
+    zeros = all(b == 0 for b in buf[bad_start:bad_end])
+    rest = buf[:bad_start] == data[:bad_start] and buf[bad_end:] == data[bad_end:]
+    v = e.verify(faulty, lambda p, n: bytes(buf[p:p + n]), size)
+    t3 = e.bad == 3 and zeros and rest and v == -1
+    results.append("skip: bad=%d zeros=%s rest=%s verify=%d -> %s" % (e.bad, zeros, rest, v, "ok" if t3 else "FAIL"))
+    ok &= t3
+    # 4. Cancel.
+    ev = threading.Event()
+    ev.set()
+    try:
+        Engine(cancel=ev).copy(lambda p, n: data[p:p + n], make_sink()[1], size)
+        results.append("cancel: did NOT stop -> FAIL")
+        ok = False
+    except Cancelled:
+        results.append("cancel: stopped -> ok")
+    for r in results:
+        log(r)
+    if not ok:
+        raise Fail("self test failed")
+    return "PASS"
+
+
+# ------------------------------------------------------------------ main
+
+def main():
+    p = argparse.ArgumentParser(prog="myapps-diskhelper")
+    p.add_argument("--watch-stdin", action="store_true", help="cancel when 'cancel' or end-of-input arrives on stdin")
+    sub = p.add_subparsers(dest="cmd")
+    l = sub.add_parser("list")
+    l.add_argument("--loops", action="store_true")
+    w = sub.add_parser("wipe")
+    w.add_argument("device")
+    w.add_argument("--table", default="gpt")
+    w.add_argument("--fs", required=True)
+    w.add_argument("--label", default="")
+    w.add_argument("--expect-size", type=int)
+    f = sub.add_parser("format")
+    f.add_argument("device")
+    f.add_argument("--fs", required=True)
+    f.add_argument("--label", default="")
+    f.add_argument("--expect-size", type=int)
+    c = sub.add_parser("clone")
+    c.add_argument("source")
+    c.add_argument("target")
+    c.add_argument("--verify", action="store_true")
+    c.add_argument("--skip-bad", action="store_true")
+    c.add_argument("--unmount-source", action="store_true")
+    c.add_argument("--expect-source", type=int)
+    c.add_argument("--expect-target", type=int)
+    sub.add_parser("selftest")
+    a = p.parse_args()
+
+    if a.cmd == "list":
+        try:
+            disks = describe(a.loops)
+            for d in disks:
+                d.pop("_node", None)
+            fss = [fs for fs in FS_ORDER if find_tool(FILESYSTEMS[fs][0])]
+            print(json.dumps({"disks": disks, "filesystems": fss}))
+            return 0
+        except Fail as e:
+            print(json.dumps({"error": str(e)}))
+            return 1
+
+    cancel = threading.Event()
+    if a.watch_stdin:
+        def watch():
+            try:
+                for line in sys.stdin:
+                    if line.strip() == "cancel":
+                        break
+            except Exception:
+                pass
+            cancel.set()
+        threading.Thread(target=watch, daemon=True).start()
+
+    try:
+        if a.cmd in ("wipe", "format", "clone") and os.geteuid() != 0:
+            raise Fail("This needs administrator rights.")
+        if a.cmd == "wipe":
+            msg = cmd_wipe(a)
+        elif a.cmd == "format":
+            msg = cmd_format(a)
+        elif a.cmd == "clone":
+            msg = cmd_clone(a, cancel)
+        elif a.cmd == "selftest":
+            msg = cmd_selftest(a)
+        else:
+            p.print_help()
+            return 2
+        emit(done=True, ok=True, msg=msg)
+        return 0
+    except Cancelled:
+        emit(done=True, ok=False, msg="Cancelled. The target is only partly copied - clone again or format it before using it.")
+        return 1
+    except (Fail, OSError, EOFError) as e:
+        emit(done=True, ok=False, msg="Failed: " + str(e))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
